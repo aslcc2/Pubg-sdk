@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       kernelsu:
-        description: "Ikut KernelSU (seperti zip ksu resmi)"
+        description: "Ikut KernelSU / KowSU (seperti zip ksu resmi)"
         type: boolean
-        default: false
+        default: true
       branch:
         description: "Branch source Scarlet"
         required: true
@@ -68,7 +68,7 @@ jobs:
           C="./scripts/config --file out/.config"
 
           if [ "${{ github.event.inputs.kernelsu }}" = "true" ]; then
-            $C -e KSU
+            $C -e KSU -e KSU_HACK_ARM64_BRANCH_LINK -e KSU_LSM_SECURITY_HOOKS
           fi
 
           # ---- support insmod / rmmod ----
@@ -90,6 +90,10 @@ jobs:
             echo "::error::Masih ada driver =m"; grep -E '=m$' out/.config; exit 1
           fi
           grep -q '^CONFIG_MODULES=y' out/.config || { echo "::error::CONFIG_MODULES gagal aktif"; exit 1; }
+          if [ "${{ github.event.inputs.kernelsu }}" = "true" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU gagal aktif"; exit 1; }
+            grep -q '^CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' out/.config || { echo "::error::CONFIG_KSU_HACK_ARM64_BRANCH_LINK gagal aktif"; exit 1; }
+          fi
 
           echo "==== Beda config vs resmi ===="
           diff <(grep '^CONFIG_' ../config.official | sort) <(grep '^CONFIG_' out/.config | sort) || true
