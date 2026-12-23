@@ -1,0 +1,195 @@
+name: Build Scarlet (lisa) + insmod support
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernelsu:
+        description: "Ikut KernelSU (seperti zip ksu resmi)"
+        type: boolean
+        default: false
+      branch:
+        description: "Branch source Scarlet"
+        required: true
+        default: "main"
+
+env:
+  KERNEL_REPO: Atom-X-Devs/scarlet_xiaomi_sm7325
+  RELEASE_TAG: v7.0
+  ARCH: arm64
+  KBUILD_BUILD_USER: lisa
+  KBUILD_BUILD_HOST: github
+  TZ: Asia/Jakarta
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex build-essential cpio curl git kmod libelf-dev libssl-dev \
+            lz4 zstd python3 python-is-python3 rsync zip unzip jq \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Clone Scarlet source
+        run: |
+          git clone --depth=1 -b "${{ github.event.inputs.branch }}" "https://github.com/$KERNEL_REPO" kernel
+          cd kernel && git log -1 --oneline
+
+      - name: Setup Neutron Clang (compiler yang dipakai Scarlet resmi)
+        run: |
+          mkdir -p "$HOME/neutron" && cd "$HOME/neutron"
+          curl -fsSL -o antman https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman
+          chmod +x antman
+          ./antman -S --noconfirm --noprogress --noaxel
+          if ! ./bin/clang --version >/dev/null 2>&1; then
+            echo "Patch glibc untuk toolchain..."
+            ./antman --patch=glibc --noconfirm
+          fi
+          ./bin/clang --version
+          echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
+
+      - name: Make args
+        run: |
+          echo "MAKE_ARGS=O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-" >> "$GITHUB_ENV"
+
+      - name: Configure (defconfig resmi + aktifkan insmod)
+        working-directory: kernel
+        run: |
+          make $MAKE_ARGS vendor/xiaomi-qgki_defconfig vendor/lisa.config
+          cp out/.config ../config.official
+
+          C="./scripts/config --file out/.config"
+
+          if [ "${{ github.event.inputs.kernelsu }}" = "true" ]; then
+            $C -e KSU
+          fi
+
+          # ---- support insmod / rmmod ----
+          $C -e MODULES -e MODULE_UNLOAD -e MODULE_FORCE_LOAD -e MODULE_FORCE_UNLOAD
+          $C -d MODULE_SIG -d MODULE_SIG_FORCE -d MODULE_SIG_ALL
+          $C -d MODVERSIONS -d MODULE_SRCVERSION_ALL -d TRIM_UNUSED_KSYMS
+          $C -e KALLSYMS -e KALLSYMS_ALL
+          make $MAKE_ARGS olddefconfig
+
+          # Semua driver tetap built-in seperti kernel resmi (jangan ada yang jadi =m)
+          for i in 1 2 3 4 5; do
+            M=$(grep -E '^CONFIG_[A-Za-z0-9_]+=m$' out/.config | cut -d= -f1 | sed 's/^CONFIG_//' || true)
+            [ -z "$M" ] && break
+            echo "Paksa built-in: $(echo $M | tr '\n' ' ')"
+            for s in $M; do $C -e "$s"; done
+            make $MAKE_ARGS olddefconfig
+          done
+          if grep -qE '=m$' out/.config; then
+            echo "::error::Masih ada driver =m"; grep -E '=m$' out/.config; exit 1
+          fi
+          grep -q '^CONFIG_MODULES=y' out/.config || { echo "::error::CONFIG_MODULES gagal aktif"; exit 1; }
+
+          echo "==== Beda config vs resmi ===="
+          diff <(grep '^CONFIG_' ../config.official | sort) <(grep '^CONFIG_' out/.config | sort) || true
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          START=$(date +%s)
+          set +e
+          make $MAKE_ARGS -k -j"$(nproc --all)" 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ $RC -ne 0 ]; then
+            {
+              echo '## ❌ Build gagal — error yang ditemukan:'
+              echo '```'
+              grep -nE 'error:|undefined (reference|symbol)|ld.lld: error|No rule to make' build.log | head -n 60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -nE 'error:|undefined (reference|symbol)|ld.lld: error|No rule to make' build.log | head -n 60
+            exit 1
+          fi
+          make $MAKE_ARGS -j"$(nproc --all)" dtbs
+          echo "Selesai dalam $(( ($(date +%s) - START) / 60 )) menit"
+          ls -lh out/arch/arm64/boot/ out/arch/arm64/boot/dts/vendor/qcom/*.dtb* 
+
+      - name: Buat dtb + dtbo.img (sama seperti zip resmi)
+        working-directory: kernel
+        run: |
+          Q=out/arch/arm64/boot/dts/vendor/qcom
+          test -f $Q/yupik.dtb
+          test -f $Q/lisa-sm7325-overlay.dtbo
+          cp $Q/yupik.dtb ../dtb
+          if [ -f $Q/dtbo.img ]; then
+            cp $Q/dtbo.img ../dtbo.img
+          elif ! python3 scripts/mkdtboimg.py create ../dtbo.img --page_size=4096 $Q/lisa-sm7325-overlay.dtbo; then
+            curl -fsSL "https://android.googlesource.com/platform/system/libufdt/+/refs/heads/main/utils/src/mkdtboimg.py?format=TEXT" | base64 -d > /tmp/mkdtboimg.py
+            python3 /tmp/mkdtboimg.py create ../dtbo.img --page_size=4096 $Q/lisa-sm7325-overlay.dtbo
+          fi
+          ls -lh ../dtb ../dtbo.img
+
+      - name: Build hello.ko (tes insmod)
+        run: |
+          mkdir -p hello
+          printf '%s\n' \
+            '#include <linux/module.h>' \
+            '#include <linux/init.h>' \
+            'static int __init hello_init(void) { pr_info("hello_lkm: loaded OK\n"); return 0; }' \
+            'static void __exit hello_exit(void) { pr_info("hello_lkm: unloaded\n"); }' \
+            'module_init(hello_init);' \
+            'module_exit(hello_exit);' \
+            'MODULE_LICENSE("GPL");' > hello/hello.c
+          echo 'obj-m += hello.o' > hello/Makefile
+          cd kernel
+          make $MAKE_ARGS M="$GITHUB_WORKSPACE/hello" modules
+          llvm-strip --strip-debug "$GITHUB_WORKSPACE/hello/hello.ko"
+          modinfo "$GITHUB_WORKSPACE/hello/hello.ko"
+
+      - name: Package (pakai AnyKernel3 dari zip resmi Scarlet)
+        run: |
+          if [ "${{ github.event.inputs.kernelsu }}" = "true" ]; then V=ksu; else V=non_ksu; fi
+          URL=$(curl -fsSL "https://api.github.com/repos/$KERNEL_REPO/releases/tags/$RELEASE_TAG" \
+                | jq -r --arg v "$V" '.assets[] | select(.name | test("-" + $v + "-lisa-")) | .browser_download_url' | head -n1)
+          echo "Template: $URL"
+          curl -fsSL -o official.zip "$URL"
+          mkdir ak3 && unzip -q official.zip -d ak3
+          rm -f ak3/META-INF/CERT.RSA ak3/META-INF/CERT.SF ak3/META-INF/MANIFEST.MF
+          cp kernel/out/arch/arm64/boot/Image ak3/Image
+          cp dtb ak3/dtb
+          cp dtbo.img ak3/dtbo.img
+          sed -i 's/^kernel.string=.*/kernel.string=Scarlet LKM (insmod)/' ak3/anykernel.sh
+          ls -lh ak3
+
+          KREL=$(cat kernel/out/include/config/kernel.release)
+          NAME="Scarlet-LKM-${V}-lisa-$(date +%Y%m%d-%H%M)"
+          echo "ZIPNAME=$NAME" >> "$GITHUB_ENV"
+          mkdir -p extra
+          cp hello/hello.ko extra/
+          cp kernel/out/.config kernel/out/Module.symvers kernel/out/System.map extra/ 2>/dev/null || true
+          echo "$KREL" > extra/kernel.release
+
+      - name: Upload FLASHABLE zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIPNAME }}
+          path: ak3/
+          compression-level: 9
+
+      - name: Upload hello.ko + devkit
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIPNAME }}-extra
+          path: extra/
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            kernel/build.log
+            kernel/out/.config
+          if-no-files-found: ignore
